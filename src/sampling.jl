@@ -23,13 +23,14 @@ function generate(
     tokenizer_for_printing = nothing,
     end_token = 128010,
     caches=kv_cache(model, 1024, 1),
+    device = identity,
     kws...
 ) where T
     n, b = size(initial_tokens, 1), size(initial_tokens, 2)
     tokens = reshape(initial_tokens, n, b)
-    n > 1 && model(tokens[1:n-1, :]; caches, mask=causal_mask, kws...)
+    n > 1 && model(device(tokens[1:n-1, :]); caches, mask=causal_mask, kws...)
     for i in 1:max_new_tokens
-        logits = model(tokens[end:end, 1]; caches, kws...)
+        logits = model(device(tokens[end:end, 1]); caches, kws...)
         tokens = [tokens; sampler(logits[:, end])]
         !isnothing(tokenizer_for_printing) && print(io, decode(tokenizer_for_printing, tokens[end:end] |> cpu, skip_special_tokens = false))
         sum(tokens[end:end]) == end_token && break

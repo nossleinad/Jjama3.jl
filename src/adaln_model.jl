@@ -53,6 +53,7 @@ function (model::AdaConditionalTransformer)(
     conditional_list     = 1:length(conditionals),
     conditional_mask_gen = default_conditional_mask,
     caches               = no_kv_cache(model),
+    cond_cache           = nothing,   # optional Ref{Any}: inference cache for cond + per-layer AdaLN params
     kws...
 )
     # --- embeddings ---
@@ -61,24 +62,36 @@ function (model::AdaConditionalTransformer)(
         h = reshape(h, size(h,1), size(h,2), 1)  # (dim, seq, 1)
     end
 
+    precomps = nothing   # per-layer cached AdaLN params (inference only)
     # --- handle empty conditionals (eq-model in tree code) ---
     if isempty(conditional_list)
         cond_dim = size(first(model.layers).attention_adaln.scale.weight, 2)
         cond = similar(first(model.layers).attention_adaln.scale.weight, cond_dim, size(h,3)); cond .= 0
         pos_mask = similar(h, Float32, 1, size(h,2), size(h,3)); pos_mask .= 0
     else
-        # --- same mask API as ConditionalTransformer ---
+        # pos_mask is recomputed every call (varies: 0 over s1, 1 over s2).
         cm = Flux.ChainRulesCore.ignore_derivatives() do
             conditional_mask_gen(tokens, conditional_list)  # (seq,batch,ncond)
         end
         pm = maximum(cm; dims=3) |> x -> dropdims(x; dims=3)            # (seq,batch)
         pos_mask = reshape(Float32.(pm), 1, size(pm,1), size(pm,2))     # (1,seq,batch)
 
-        # --- sum conditioning channels ---
-        cond = nothing
-        for (ic, c) in enumerate(conditional_list)
-            ci = model.cond_embeddings[c](conditionals[ic])  # (dim,batch)
-            cond = (cond === nothing) ? ci : (cond .+ ci)
+        # cond (and per-layer AdaLN params) depend only on `conditionals`, which are
+        # constant across a generation — so with an inference cond_cache we compute
+        # them once and reuse across all decode tokens. Training passes no cache and
+        # recomputes (differentiable) as before.
+        if cond_cache !== nothing && isassigned(cond_cache)
+            cond, precomps = cond_cache[]
+        else
+            cond = nothing
+            for (ic, c) in enumerate(conditional_list)
+                ci = model.cond_embeddings[c](conditionals[ic])  # (dim,batch)
+                cond = (cond === nothing) ? ci : (cond .+ ci)
+            end
+            if cond_cache !== nothing
+                precomps = [block_adaln_precompute(layer, cond) for layer in model.layers]
+                cond_cache[] = (cond, precomps)
+            end
         end
     end
 
@@ -87,14 +100,15 @@ function (model::AdaConditionalTransformer)(
     kw_nt = (; kws...)
     layer_kws = Base.structdiff(kw_nt, (checkpoint_layers = checkpoint_layers,))
 
-    for (layer, cache) in zip(model.layers, caches)
+    for (i, (layer, cache)) in enumerate(zip(model.layers, caches))
         if checkpoint_layers
             h = Flux.Zygote.checkpointed(
                 (h_, c_, pm_) -> layer(h_, c_, pm_; rope=rope, cache=cache, layer_kws...),
                 h, cond, pos_mask,
             )
         else
-            h = layer(h, cond, pos_mask; rope, cache, layer_kws...)
+            lp = precomps === nothing ? nothing : precomps[i]
+            h = layer(h, cond, pos_mask; rope, cache, precomp=lp, layer_kws...)
         end
     end
 
@@ -149,6 +163,7 @@ function generate(
     sampler::Function=argmax_sampler,
     tokenizer_for_printing = nothing,
     end_token = 128010,
+    n_end_token::Int = 1,           # stop after the n-th occurrence of end_token
     caches=kv_cache(model, 1024, 1),
     device=identity,
     kws...
@@ -157,13 +172,17 @@ function generate(
     tokens = reshape(initial_tokens, n, b)
     conditionals = device(conditionals)
     n > 1 && model(device(tokens[1:n-1, :]), conditionals; caches, mask=causal_mask, kws...)
+    n_seen = 0
     for _ in 1:max_new_tokens
         logits = model(device(tokens[end:end, 1]), conditionals; caches, kws...)
         newtok = sampler(logits[:, end])
         newtok = newtok isa Number ? reshape([newtok], 1, 1) : reshape(newtok, 1, :)
         tokens = vcat(tokens, newtok)
         !isnothing(tokenizer_for_printing) && print(io, decode(tokenizer_for_printing, tokens[end:end] |> cpu, skip_special_tokens = false))
-        sum(tokens[end:end]) == end_token && break
+        if sum(tokens[end:end]) == end_token
+            n_seen += 1
+            n_seen >= n_end_token && break
+        end
     end
     return tokens
 end

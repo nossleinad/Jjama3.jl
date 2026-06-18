@@ -48,10 +48,22 @@ function AdaLN(input_dim::Int, cond_dim::Int; norm_eps=1f-5, with_gate::Bool=fal
     AdaLN(norm, scale, shift, gate)
 end
 
-function (adaln::AdaLN)(x, cond, pos_mask=nothing)
+# Precompute the cond-only Dense outputs (scale, shift, gate-raw). These depend
+# only on `cond`, which is constant across a generation, so decode can reuse them
+# instead of re-running the Denses every token. See the cond_cache path in the
+# AdaConditionalTransformer forward.
+adaln_precompute(adaln::AdaLN, cond) =
+    (adaln.scale(cond), adaln.shift(cond), isnothing(adaln.gate) ? nothing : adaln.gate(cond))
+
+function (adaln::AdaLN)(x, cond, pos_mask=nothing; precomp=nothing)
     normalized = adaln.norm(x)
-    scale_params = adaln.scale(cond)
-    shift_params = adaln.shift(cond)
+    if precomp === nothing
+        scale_params = adaln.scale(cond)
+        shift_params = adaln.shift(cond)
+        gate_raw     = isnothing(adaln.gate) ? nothing : adaln.gate(cond)
+    else
+        scale_params, shift_params, gate_raw = precomp
+    end
 
     if ndims(x) == 3
         scale_params = reshape(scale_params, size(scale_params, 1), 1, size(scale_params, 2))
@@ -65,7 +77,7 @@ function (adaln::AdaLN)(x, cond, pos_mask=nothing)
         return conditioned, one(eltype(normalized))
     end
 
-    gate_params = adaln.gate(cond)
+    gate_params = gate_raw
     if ndims(x) == 3
         gate_params = reshape(gate_params, size(gate_params, 1), 1, size(gate_params, 2))
     end
@@ -258,14 +270,19 @@ function AdaTransformerBlock(
     )
 end
 
+# Per-block precompute: (attn_adaln_precomp, ffn_adaln_precomp).
+block_adaln_precompute(block::AdaTransformerBlock, cond) =
+    (adaln_precompute(block.attention_adaln, cond), adaln_precompute(block.ffn_adaln, cond))
+
 function (block::AdaTransformerBlock)(
     x, cond, pos_mask=nothing;
-    rope=identity, cache=no_cache, sdpa=sdpa, mask=false
+    rope=identity, cache=no_cache, sdpa=sdpa, mask=false, precomp=nothing
 )
-    x_mod, attn_gate = block.attention_adaln(x, cond, pos_mask)
+    ap, fp = precomp === nothing ? (nothing, nothing) : precomp
+    x_mod, attn_gate = block.attention_adaln(x, cond, pos_mask; precomp=ap)
     h                = x .+ attn_gate .* block.attention(x_mod; rope, cache, sdpa, mask)
 
-    h_mod, ffn_gate  = block.ffn_adaln(h, cond, pos_mask)
+    h_mod, ffn_gate  = block.ffn_adaln(h, cond, pos_mask; precomp=fp)
     out              = h .+ ffn_gate .* block.feed_forward(h_mod)
     return out
 end
